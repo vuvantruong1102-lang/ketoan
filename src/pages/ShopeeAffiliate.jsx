@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { supabase } from '../lib/supabase'
 import { Panel, Alert, Empty, Loading } from '../components/ui'
 import { vnd, dmy } from '../lib/format'
@@ -7,17 +7,19 @@ const today = () => new Date().toISOString().slice(0, 10)
 
 export default function ShopeeAffiliate() {
   const [rows, setRows] = useState(null)        // bảng 1: hoa hồng hàng ngày
-  const [recs, setRecs] = useState(null)        // bảng 3: đối soát
+  const [recs, setRecs] = useState(null)        // bảng 2: đối soát
   const [err, setErr] = useState('')
-  const [expanded, setExpanded] = useState(null) // mã thanh toán đang mở chi tiết
-  // tìm tổng hoa hồng theo khoảng ngày (panel 2)
+  // lọc danh sách hoa hồng hàng ngày theo khoảng
   const [searchRange, setSearchRange] = useState({ from: '', to: '' })
+  // dòng đối soát đang sửa (object) hoặc null
+  const [editing, setEditing] = useState(null)
 
   // form bảng 1
   const [f1, setF1] = useState({ tx_date: today(), amount: '', payment_code: '' })
-  // form bảng 3
+  // form bảng 2 (đối soát)
   const [f3, setF3] = useState({
-    reconcile_date: today(), period_from: '', period_to: '', shopee_amount: '',
+    reconcile_date: today(), period_from: '', period_to: '',
+    shopee_amount: '', shopee_amount_vat: '',
   })
 
   async function load() {
@@ -55,36 +57,24 @@ export default function ShopeeAffiliate() {
     load()
   }
 
-  // ---- Bảng 2: gom theo mã thanh toán ----
-  const grouped = useMemo(() => {
-    const map = new Map()
-    for (const r of rows || []) {
-      const key = r.payment_code || '(chưa có mã)'
-      if (!map.has(key)) map.set(key, { code: key, total: 0, items: [] })
-      const g = map.get(key)
-      g.total += Number(r.amount)
-      g.items.push(r)
-    }
-    // sắp theo ngày sớm nhất của mã
-    return Array.from(map.values()).sort((a, b) => {
-      const da = Math.min(...a.items.map((x) => +new Date(x.tx_date)))
-      const db = Math.min(...b.items.map((x) => +new Date(x.tx_date)))
-      return db - da
-    })
-  }, [rows])
-
   // tổng hoa hồng từ đầu đến nay
   const grandTotal = useMemo(
     () => (rows || []).reduce((s, r) => s + Number(r.amount), 0), [rows])
 
-  // ---- Bảng 3: đối soát ----
+  // lọc danh sách hoa hồng hàng ngày theo khoảng ngày
+  const filteredRows = useMemo(() => {
+    const { from, to } = searchRange
+    if (!from && !to) return rows || []
+    return (rows || []).filter((r) =>
+      (!from || r.tx_date >= from) && (!to || r.tx_date <= to))
+  }, [rows, searchRange])
+
+  // ---- Bảng 2: đối soát ----
   function sumInRange(from, to) {
     if (!from || !to) return 0
     return (rows || []).reduce((s, r) =>
       (r.tx_date >= from && r.tx_date <= to) ? s + Number(r.amount) : s, 0)
   }
-  // tổng hoa hồng theo khoảng tìm kiếm ở panel 2
-  const searchTotal = sumInRange(searchRange.from, searchRange.to)
   // tổng tự nhập theo khoảng đang nhập ở form (xem trước)
   const f3MyTotal = sumInRange(f3.period_from, f3.period_to)
   const f3Diff = f3MyTotal - Number(f3.shopee_amount || 0)
@@ -99,14 +89,50 @@ export default function ShopeeAffiliate() {
       period_from: f3.period_from,
       period_to: f3.period_to,
       shopee_amount: Number(f3.shopee_amount),
+      shopee_amount_vat: f3.shopee_amount_vat === '' ? null : Number(f3.shopee_amount_vat),
+      status: 'unpaid',
     })
     if (error) { setErr(error.message); return }
-    setF3({ reconcile_date: today(), period_from: '', period_to: '', shopee_amount: '' })
+    setF3({
+      reconcile_date: today(), period_from: '', period_to: '',
+      shopee_amount: '', shopee_amount_vat: '',
+    })
     load()
   }
+
+  // cập nhật nhanh 1 trường của dòng đối soát (trạng thái / ngày thanh toán)
+  async function patchReconcile(id, patch) {
+    setErr('')
+    // cập nhật lạc quan trên UI
+    setRecs((list) => (list || []).map((x) => (x.id === id ? { ...x, ...patch } : x)))
+    const { error } = await supabase.from('shopee_reconcile').update(patch).eq('id', id)
+    if (error) { setErr(error.message); load() }
+  }
+
+  // lưu dòng đang sửa (modal/inline toàn bộ)
+  async function saveEditing() {
+    setErr('')
+    const e = editing
+    if (!e.period_from || !e.period_to) { setErr('Chọn khoảng thời gian đối soát.'); return }
+    if (e.period_to < e.period_from) { setErr('“Đến ngày” phải sau “Từ ngày”.'); return }
+    const { error } = await supabase.from('shopee_reconcile').update({
+      reconcile_date: e.reconcile_date,
+      period_from: e.period_from,
+      period_to: e.period_to,
+      shopee_amount: e.shopee_amount === '' || e.shopee_amount == null ? 0 : Number(e.shopee_amount),
+      shopee_amount_vat: e.shopee_amount_vat === '' || e.shopee_amount_vat == null ? null : Number(e.shopee_amount_vat),
+      status: e.status || 'unpaid',
+      paid_date: e.paid_date || null,
+    }).eq('id', e.id)
+    if (error) { setErr(error.message); return }
+    setEditing(null)
+    load()
+  }
+
   async function delReconcile(r) {
     if (!confirm('Xóa dòng đối soát này?')) return
     await supabase.from('shopee_reconcile').delete().eq('id', r.id)
+    if (editing && editing.id === r.id) setEditing(null)
     load()
   }
 
@@ -125,8 +151,13 @@ export default function ShopeeAffiliate() {
 
       {loading ? <Loading /> : (
         <div className="shopee-cols">
-          {/* ---------- BẢNG 1 ---------- */}
+          {/* ---------- CỘT 1 · HOA HỒNG HÀNG NGÀY ---------- */}
           <Panel title="1 · Hoa hồng hàng ngày">
+            {/* tổng hoa hồng từ đầu đến nay (chuyển từ cột 2 cũ sang) */}
+            <div className="alert" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+              Tổng hoa hồng đã nhận (từ đầu): <b>{vnd(grandTotal)}</b>
+            </div>
+
             <div className="field">
               <label>Ngày</label>
               <input type="date" value={f1.tx_date}
@@ -146,14 +177,28 @@ export default function ShopeeAffiliate() {
               + Thêm ngày
             </button>
 
+            {/* lọc danh sách theo khoảng ngày */}
+            <div className="row c2" style={{ marginTop: 14 }}>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Tìm từ ngày</label>
+                <input type="date" value={searchRange.from}
+                  onChange={(e) => setSearchRange({ ...searchRange, from: e.target.value })} />
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label>Đến ngày</label>
+                <input type="date" value={searchRange.to}
+                  onChange={(e) => setSearchRange({ ...searchRange, to: e.target.value })} />
+              </div>
+            </div>
+
             <table className="grid" style={{ marginTop: 14 }}>
               <thead>
                 <tr><th>Ngày</th><th className="num">Số tiền</th><th>Mã</th><th style={{ width: 28 }}></th></tr>
               </thead>
               <tbody>
-                {rows.length === 0 ? (
+                {filteredRows.length === 0 ? (
                   <tr><td colSpan={4}><Empty>Chưa có dữ liệu.</Empty></td></tr>
-                ) : rows.map((r) => (
+                ) : filteredRows.map((r) => (
                   <tr key={r.id}>
                     <td>{dmy(r.tx_date)}</td>
                     <td className="num">{vnd(r.amount)}</td>
@@ -165,68 +210,8 @@ export default function ShopeeAffiliate() {
             </table>
           </Panel>
 
-          {/* ---------- BẢNG 2 ---------- */}
-          <Panel title="2 · Gom theo mã thanh toán">
-            {/* tổng hoa hồng từ đầu đến nay */}
-            <div className="alert" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-              Tổng hoa hồng đã nhận (từ đầu): <b>{vnd(grandTotal)}</b>
-            </div>
-
-            {/* tìm tổng hoa hồng theo khoảng ngày */}
-            <div className="row c2" style={{ marginBottom: 8 }}>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Từ ngày</label>
-                <input type="date" value={searchRange.from}
-                  onChange={(e) => setSearchRange({ ...searchRange, from: e.target.value })} />
-              </div>
-              <div className="field" style={{ marginBottom: 0 }}>
-                <label>Đến ngày</label>
-                <input type="date" value={searchRange.to}
-                  onChange={(e) => setSearchRange({ ...searchRange, to: e.target.value })} />
-              </div>
-            </div>
-            {searchRange.from && searchRange.to && (
-              <div className="alert" style={{ background: '#f7f9fb', color: 'var(--ink)', fontSize: 13 }}>
-                Tổng hoa hồng trong khoảng: <b>{vnd(searchTotal)}</b>
-              </div>
-            )}
-
-            {grouped.length === 0 ? <Empty>Chưa có dữ liệu.</Empty> : (
-              <table className="grid">
-                <thead>
-                  <tr><th>Mã thanh toán</th><th className="num">Tổng hoa hồng</th></tr>
-                </thead>
-                <tbody>
-                  {grouped.map((g) => (
-                    <Fragment key={g.code}>
-                      <tr style={{ cursor: 'pointer' }}
-                        onClick={() => setExpanded(expanded === g.code ? null : g.code)}>
-                        <td style={{ fontWeight: 500 }}>
-                          <span style={{ display: 'inline-block', width: 14 }}>
-                            {expanded === g.code ? '▾' : '▸'}
-                          </span>
-                          {g.code}
-                          <span className="muted" style={{ fontSize: 12 }}> · {g.items.length} ngày</span>
-                        </td>
-                        <td className="num" style={{ fontWeight: 600 }}>{vnd(g.total)}</td>
-                      </tr>
-                      {expanded === g.code && g.items
-                        .slice().sort((a, b) => a.tx_date.localeCompare(b.tx_date))
-                        .map((it) => (
-                          <tr key={'d' + it.id} style={{ background: '#f9fbfc' }}>
-                            <td style={{ paddingLeft: 28 }} className="muted">{dmy(it.tx_date)}</td>
-                            <td className="num muted">{vnd(it.amount)}</td>
-                          </tr>
-                        ))}
-                    </Fragment>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </Panel>
-
-          {/* ---------- BẢNG 3 ---------- */}
-          <Panel title="3 · Đối soát với Shopee">
+          {/* ---------- CỘT 2 · ĐỐI SOÁT VỚI SHOPEE ---------- */}
+          <Panel title="2 · Đối soát với Shopee">
             <div className="field">
               <label>Ngày đối soát</label>
               <input type="date" value={f3.reconcile_date}
@@ -244,10 +229,18 @@ export default function ShopeeAffiliate() {
                   onChange={(e) => setF3({ ...f3, period_to: e.target.value })} />
               </div>
             </div>
-            <div className="field">
-              <label>Số tiền Shopee đối soát</label>
-              <input type="number" step="any" value={f3.shopee_amount}
-                onChange={(e) => setF3({ ...f3, shopee_amount: e.target.value })} />
+            <div className="row c2">
+              <div className="field">
+                <label>Số tiền Shopee đối soát</label>
+                <input type="number" step="any" value={f3.shopee_amount}
+                  onChange={(e) => setF3({ ...f3, shopee_amount: e.target.value })} />
+              </div>
+              <div className="field">
+                <label>Shopee TT cả VAT</label>
+                <input type="number" step="any" placeholder="Số tiền Shopee thanh toán gồm VAT"
+                  value={f3.shopee_amount_vat}
+                  onChange={(e) => setF3({ ...f3, shopee_amount_vat: e.target.value })} />
+              </div>
             </div>
 
             {/* xem trước chênh lệch trước khi lưu */}
@@ -274,12 +267,15 @@ export default function ShopeeAffiliate() {
                   <th className="num">Hoa hồng</th>
                   <th className="num">Shopee TT</th>
                   <th className="num">Chênh</th>
-                  <th style={{ width: 28 }}></th>
+                  <th className="num">Shopee TT cả VAT</th>
+                  <th>Trạng thái</th>
+                  <th>Ngày thanh toán</th>
+                  <th style={{ width: 56 }}></th>
                 </tr>
               </thead>
               <tbody>
                 {recs.length === 0 ? (
-                  <tr><td colSpan={6}><Empty>Chưa có đối soát.</Empty></td></tr>
+                  <tr><td colSpan={9}><Empty>Chưa có đối soát.</Empty></td></tr>
                 ) : recs.map((r) => {
                   const my = sumInRange(r.period_from, r.period_to)  // hoa hồng theo khoảng
                   const diff = my - Number(r.shopee_amount)
@@ -294,13 +290,101 @@ export default function ShopeeAffiliate() {
                           {diff > 0 ? '+' : ''}{vnd(diff)}
                         </span>
                       </td>
-                      <td><button className="icon-btn del" onClick={() => delReconcile(r)}>✕</button></td>
+                      <td className="num">
+                        {r.shopee_amount_vat == null
+                          ? <span className="muted">—</span>
+                          : vnd(r.shopee_amount_vat)}
+                      </td>
+                      <td>
+                        <select className="cell-input"
+                          value={r.status || 'unpaid'}
+                          onChange={(e) => patchReconcile(r.id, { status: e.target.value })}>
+                          <option value="unpaid">Chưa thanh toán</option>
+                          <option value="paid">Đã thanh toán</option>
+                        </select>
+                      </td>
+                      <td>
+                        <input type="date" className="cell-input"
+                          value={r.paid_date ? String(r.paid_date).slice(0, 10) : ''}
+                          onChange={(e) => patchReconcile(r.id, { paid_date: e.target.value || null })} />
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <button className="icon-btn" title="Sửa" onClick={() => setEditing({
+                          ...r,
+                          shopee_amount: r.shopee_amount ?? '',
+                          shopee_amount_vat: r.shopee_amount_vat ?? '',
+                          paid_date: r.paid_date ? String(r.paid_date).slice(0, 10) : '',
+                        })}>✎</button>
+                        <button className="icon-btn del" title="Xóa" onClick={() => delReconcile(r)}>✕</button>
+                      </td>
                     </tr>
                   )
                 })}
               </tbody>
             </table>
           </Panel>
+        </div>
+      )}
+
+      {/* ---------- MODAL SỬA DÒNG ĐỐI SOÁT ---------- */}
+      {editing && (
+        <div className="modal-bg" onClick={() => setEditing(null)}>
+          <div className="modal" onClick={(ev) => ev.stopPropagation()}>
+            <div className="modal-head">
+              <h2>Sửa dòng đối soát</h2>
+              <button className="icon-btn" onClick={() => setEditing(null)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label>Ngày đối soát</label>
+                <input type="date" value={editing.reconcile_date || ''}
+                  onChange={(e) => setEditing({ ...editing, reconcile_date: e.target.value })} />
+              </div>
+              <div className="row c2">
+                <div className="field">
+                  <label>Từ ngày</label>
+                  <input type="date" value={editing.period_from || ''}
+                    onChange={(e) => setEditing({ ...editing, period_from: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>Đến ngày</label>
+                  <input type="date" value={editing.period_to || ''}
+                    onChange={(e) => setEditing({ ...editing, period_to: e.target.value })} />
+                </div>
+              </div>
+              <div className="row c2">
+                <div className="field">
+                  <label>Số tiền Shopee đối soát</label>
+                  <input type="number" step="any" value={editing.shopee_amount}
+                    onChange={(e) => setEditing({ ...editing, shopee_amount: e.target.value })} />
+                </div>
+                <div className="field">
+                  <label>Shopee TT cả VAT</label>
+                  <input type="number" step="any" value={editing.shopee_amount_vat}
+                    onChange={(e) => setEditing({ ...editing, shopee_amount_vat: e.target.value })} />
+                </div>
+              </div>
+              <div className="row c2">
+                <div className="field">
+                  <label>Trạng thái</label>
+                  <select value={editing.status || 'unpaid'}
+                    onChange={(e) => setEditing({ ...editing, status: e.target.value })}>
+                    <option value="unpaid">Chưa thanh toán</option>
+                    <option value="paid">Đã thanh toán</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Ngày thanh toán</label>
+                  <input type="date" value={editing.paid_date || ''}
+                    onChange={(e) => setEditing({ ...editing, paid_date: e.target.value })} />
+                </div>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button className="btn ghost" onClick={() => setEditing(null)}>Hủy</button>
+              <button className="btn accent" onClick={saveEditing}>Lưu</button>
+            </div>
+          </div>
         </div>
       )}
     </div>
